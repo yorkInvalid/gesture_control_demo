@@ -1,0 +1,354 @@
+=
+<!DOCTYPE html>
+<html lang="zh">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Monster Hand Tracking Demo</title>
+
+    <script src="https://unpkg.com/three@0.136.0/build/three.min.js"></script>
+    <script src="https://unpkg.com/three@0.136.0/examples/js/loaders/GLTFLoader.js"></script>
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js"
+        crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"
+        crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+            font-family: 'Courier New', Courier, monospace;
+        }
+
+        #loading-screen {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            background: black;
+            color: #cc0000;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            z-index: 100;
+            transition: opacity 1s;
+        }
+
+        #loading-bar {
+            width: 300px;
+            height: 4px;
+            background: #330000;
+            margin-top: 20px;
+        }
+
+        #progress {
+            width: 0%;
+            height: 100%;
+            background: #cc0000;
+            transition: width 0.2s;
+            box-shadow: 0 0 10px #ff0000;
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #ff0000;
+            font-weight: bold;
+            font-size: 24px;
+            text-shadow: 0 0 10px #ff0000;
+            pointer-events: none;
+            z-index: 10;
+            display: none;
+        }
+
+        .input_video {
+            display: none;
+        }
+
+        .output_canvas {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            transform: scaleX(-1);
+            z-index: 2;
+            opacity: 0.1;
+            pointer-events: none;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div id="loading-screen">
+        <h1>LOADING 3D SCENE</h1>
+        <div id="loading-bar">
+            <div id="progress"></div>
+        </div>
+        <p id="loading-text">Loading Assets...</p>
+    </div>
+
+    <div id="ui-layer">WAITING FOR NEURAL LINK...</div>
+    <video class="input_video"></video>
+    <canvas class="output_canvas" width="1280" height="720"></canvas>
+    <div id="canvas-container"></div>
+
+    <script>
+        // --- 内置烟雾纹理 (Base64)，用于真实的尘土效果 ---
+        const smokeTextureBase64 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAAAdVBMVEUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA7sYo5AAAAJXRSTlMABwwgIis2OTtFSEtQV19iZWptdnd8hIeLk5WfoKGlq7K5wcrS6Z0xVAAAAfJJREFUeNrNl9uWgyAMRG0RUVH//x933oK1ra16e9j7MCdzGsiQELrG8S8c84d1XQ8H1l7X1z0cWOv6uocDa11f93BgrS/rX57/lV95/lP42fMvCj9r/lHhZ8v/Cj9T/lthg58h/zNs8Wvkf4QtfoX8j7DJL5f/CTb5pfIfYZPfX/5H2OL3lf8Ztvi95X+FDX5f+V9hh99T/kfY4veT/xm2+L3k/4Qtfg/5X2GLv6/8z7DF31P+R9ji7yb/E2zzd5P/Ebb5u8j/BFv8HeR/hi3+vvI/wxa/r/zPsMHvJ/9H2OL3lf8Jtvk95X+GLX4/+T/DJr+P/I+wyS+V/wk2+eXyP8MWv1T+Z9jiV8v/CFv8Kvl/hQ1+lfzPsMHPlP9X2ODnyP8IbPDz5H+FDX6e/H9D4T84f/78P8Y7/gH5Wf+A/Kz/V/lZ/4D8rH9Aftb/Kz/rH5Cf9Q/Iz/p/lZ/1D8jP+gfkZ/2/ys/6B+Rn/QPy8391Pj4XFhYW+C4gICAsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsL/oCXj8fD9rK+0YAAAAASUVORK5CYII=';
+        const smokeTexture = new THREE.TextureLoader().load(smokeTextureBase64);
+
+        // --- 全局变量 ---
+        let scene, camera, renderer, mixer;
+        let monsterModel, monsterAction;
+        let lightningSphere, lightningMat;
+        let isGrabbing = false;
+        let targetX = 0, targetY = 2;
+        const clock = new THREE.Clock();
+
+        // 物理变量
+        let monsterVelocityY = 0;
+        const gravity = -25;
+        let isGrounded = false;
+        let impactDustGroup = null; // 改为 Sprite 组
+
+        // --- 加载管理器 ---
+        const manager = new THREE.LoadingManager();
+        manager.onProgress = function (url, itemsLoaded, itemsTotal) {
+            const percent = (itemsLoaded / itemsTotal) * 100;
+            document.getElementById('progress').style.width = percent + '%';
+            document.getElementById('loading-text').innerText = `Loading: ${Math.round(percent)}%`;
+        };
+        manager.onLoad = function () {
+            const loadingScreen = document.getElementById('loading-screen');
+            loadingScreen.style.opacity = 0;
+            setTimeout(() => { loadingScreen.style.display = 'none'; }, 1000);
+            document.getElementById('ui-layer').style.display = 'block';
+        };
+
+        // --- 场景初始化 ---
+        scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x1a0505, 0.035);
+        camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.set(0, 2, 7);
+        renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 0.8;
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+        // --- 加载素材 ---
+        const textureLoader = new THREE.TextureLoader(manager);
+        textureLoader.load('sky.jpg', function (texture) {
+            texture.mapping = THREE.EquirectangularReflectionMapping;
+            scene.environment = texture;
+            scene.background = texture;
+            scene.backgroundIntensity = 0.2;
+        });
+
+        const groundColor = textureLoader.load('ground_color.jpg');
+        const groundNormal = textureLoader.load('ground_normal.jpg');
+        const groundRough = textureLoader.load('ground_roughness.jpg');
+        const groundDisp = textureLoader.load('ground_disp.png');
+        [groundColor, groundNormal, groundRough, groundDisp].forEach(t => {
+            t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.RepeatWrapping; t.repeat.set(8, 8);
+        });
+
+        const groundGeo = new THREE.PlaneGeometry(60, 60, 256, 256);
+        const groundMat = new THREE.MeshStandardMaterial({
+            map: groundColor, normalMap: groundNormal, roughnessMap: groundRough,
+            displacementMap: groundDisp, displacementScale: 1.5, color: 0x888888
+        });
+        const ground = new THREE.Mesh(groundGeo, groundMat);
+        ground.rotation.x = -Math.PI / 2;
+        ground.receiveShadow = true;
+        scene.add(ground);
+
+        const dirLight = new THREE.DirectionalLight(0xaaccff, 2);
+        dirLight.position.set(-10, 20, -10);
+        dirLight.castShadow = true;
+        dirLight.shadow.mapSize.set(1024, 1024);
+        scene.add(dirLight);
+
+        const monsterLight = new THREE.PointLight(0xff0000, 0, 10);
+        scene.add(monsterLight);
+
+        // --- 闪电 Shader ---
+        const lightningVertexShader = `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+        const lightningFragmentShader = `uniform float uOpacity; uniform float uSeed; varying vec2 vUv; float random(vec2 st) { return fract(sin(dot(st.xy, vec2(12.9898,78.233))) * 43758.5453123); } float noise(vec2 st) { vec2 i = floor(st); vec2 f = fract(st); float a = random(i); float b = random(i + vec2(1.0, 0.0)); float c = random(i + vec2(0.0, 1.0)); float d = random(i + vec2(1.0, 1.0)); vec2 u = f * f * (3.0 - 2.0 * f); return mix(a, b, u.x) + (c - a)* u.y * (1.0 - u.x) + (d - b) * u.x * u.y; } void main() { vec2 pos = vUv * 10.0; float n = noise(pos + uSeed); float lightning = 1.0 - abs(n - 0.5) * 50.0; lightning = max(lightning, 0.0); vec3 color = mix(vec3(1.0, 0.2, 0.2), vec3(1.0, 1.0, 1.0), lightning); gl_FragColor = vec4(color, lightning * uOpacity); }`;
+        const lightningGeo = new THREE.SphereGeometry(40, 32, 32);
+        lightningMat = new THREE.ShaderMaterial({ vertexShader: lightningVertexShader, fragmentShader: lightningFragmentShader, uniforms: { uOpacity: { value: 0 }, uSeed: { value: 0 } }, transparent: true, side: THREE.BackSide, depthWrite: false, blending: THREE.AdditiveBlending });
+        lightningSphere = new THREE.Mesh(lightningGeo, lightningMat);
+        scene.add(lightningSphere);
+
+        // --- 加载模型 ---
+        const gltfLoader = new THREE.GLTFLoader(manager);
+        gltfLoader.load('tree.glb', function (gltf) {
+            const treeModel = gltf.scene;
+            for (let i = 0; i < 10; i++) {
+                const clone = treeModel.clone();
+                // --- 关键修改：增大生成半径，避开中心 ---
+                const angle = Math.random() * Math.PI * 2;
+                // 最小半径从 5 改为 12，确保中心区域空旷
+                const radius = 12 + Math.random() * 15;
+                clone.position.set(Math.cos(angle) * radius, -0.5, Math.sin(angle) * radius);
+                const scale = 0.5 + Math.random() * 1.5; clone.scale.set(scale, scale, scale); clone.rotation.y = Math.random() * Math.PI;
+                clone.traverse((node) => { if (node.isMesh) { node.castShadow = true; node.receiveShadow = true; if (node.material) node.material.color.setHex(0xaa8888); } });
+                scene.add(clone);
+            }
+        });
+
+        gltfLoader.load('monster.glb', function (gltf) {
+            monsterModel = gltf.scene;
+            monsterModel.scale.set(1, 1, 1);
+            monsterModel.position.set(0, 5, 0);
+            monsterModel.traverse((node) => { if (node.isMesh) { node.castShadow = true; node.receiveShadow = true; } });
+            scene.add(monsterModel);
+            if (gltf.animations && gltf.animations.length > 0) {
+                mixer = new THREE.AnimationMixer(monsterModel);
+                monsterAction = mixer.clipAction(gltf.animations[0]);
+                monsterAction.play();
+            }
+        });
+
+        // --- 环境漂浮粒子 ---
+        const pGeo = new THREE.BufferGeometry(); const pCount = 2000; const pPos = new Float32Array(pCount * 3);
+        for (let i = 0; i < pCount * 3; i++) pPos[i] = (Math.random() - 0.5) * 50;
+        pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+        const pMat = new THREE.PointsMaterial({ size: 0.05, color: 0xffaaaa, opacity: 0.6, transparent: true });
+        const particles = new THREE.Points(pGeo, pMat);
+        scene.add(particles);
+
+        // --- 新增功能：创建真实的尘土材质撞击效果 (使用 Sprite) ---
+        function createImpactDust(position) {
+            if (impactDustGroup) {
+                scene.remove(impactDustGroup);
+                impactDustGroup = null;
+            }
+            impactDustGroup = new THREE.Group();
+            // 尘土材质：使用烟雾纹理，设置为土褐色
+            const dustMaterial = new THREE.SpriteMaterial({
+                map: smokeTexture,
+                color: 0x8b5a2b, // 土褐色
+                transparent: true, opacity: 0.8, depthWrite: false, blending: THREE.NormalBlending
+            });
+
+            const dustCount = 25;
+            for (let i = 0; i < dustCount; i++) {
+                const sprite = new THREE.Sprite(dustMaterial);
+                sprite.position.set(position.x + (Math.random() - 0.5) * 3, position.y + Math.random() * 1.5, position.z + (Math.random() - 0.5) * 3);
+                const scale = 2 + Math.random() * 3;
+                sprite.scale.set(scale, scale, scale);
+                sprite.material.rotation = Math.random() * Math.PI * 2;
+                sprite.userData = {
+                    velocity: new THREE.Vector3((Math.random() - 0.5) * 4, Math.random() * 6, (Math.random() - 0.5) * 4),
+                    rotationSpeed: (Math.random() - 0.5) * 0.1
+                };
+                impactDustGroup.add(sprite);
+            }
+            impactDustGroup.userData.life = 1.5;
+            scene.add(impactDustGroup);
+        }
+
+        function triggerImpact() {
+            isGrounded = true;
+            monsterVelocityY = 0;
+            monsterModel.position.y = -0.5;
+            if (mixer) mixer.timeScale = 0;
+            createImpactDust(monsterModel.position);
+            monsterLight.intensity = 15;
+            monsterLight.position.copy(monsterModel.position);
+            monsterLight.position.y = 1;
+        }
+
+        // --- Hand Tracking ---
+        const videoElement = document.getElementsByClassName('input_video')[0];
+        const uiText = document.getElementById('ui-layer');
+        function onResults(results) {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                for (const landmarks of results.multiHandLandmarks) {
+                    const thumb = landmarks[4]; const index = landmarks[8]; const palm = landmarks[9];
+                    const dist = Math.hypot(thumb.x - index.x, thumb.y - index.y);
+                    const x = (1 - palm.x - 0.5) * 8; const y = (0.5 - palm.y) * 5 + 2;
+                    if (dist < 0.08) {
+                        isGrabbing = true;
+                        isGrounded = false;
+                        monsterVelocityY = 0;
+                        if (mixer) mixer.timeScale = 1;
+                        targetX = x; targetY = y;
+                        uiText.innerText = "⚠️ TELEKINESIS ACTIVE ⚠️"; uiText.style.color = "red"; uiText.style.textShadow = "0 0 20px red";
+                    } else {
+                        isGrabbing = false;
+                        uiText.innerText = "Waiting for Gesture..."; uiText.style.color = "#880000"; uiText.style.textShadow = "none";
+                    }
+                }
+            } else { isGrabbing = false; }
+        }
+        const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
+        hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+        hands.onResults(onResults);
+        const cam = new Camera(videoElement, { onFrame: async () => { await hands.send({ image: videoElement }); }, width: 1280, height: 720 });
+        cam.start();
+
+        // --- 渲染循环 ---
+        function animate() {
+            requestAnimationFrame(animate);
+            const delta = clock.getDelta();
+            const elapsed = clock.getElapsedTime();
+            if (mixer) mixer.update(delta);
+            if (scene.backgroundRotation) scene.backgroundRotation.y += 0.0003;
+            particles.rotation.y = elapsed * 0.05; particles.position.y = Math.sin(elapsed * 0.2) * 2;
+
+            if (monsterModel) {
+                if (isGrabbing) {
+                    monsterModel.position.x += (targetX - monsterModel.position.x) * 0.1;
+                    monsterModel.position.y += (targetY - monsterModel.position.y) * 0.1;
+                    monsterModel.rotation.x = Math.sin(elapsed * 20) * 0.1;
+                    monsterModel.rotation.z = Math.cos(elapsed * 20) * 0.1;
+                    monsterLight.intensity = 5 + Math.random() * 2;
+                    monsterLight.position.copy(monsterModel.position);
+                } else {
+                    if (!isGrounded) {
+                        monsterVelocityY += gravity * delta;
+                        monsterModel.position.y += monsterVelocityY * delta;
+                        monsterModel.rotation.x += monsterVelocityY * 0.005;
+                        if (monsterModel.position.y < 0.2) { triggerImpact(); }
+                        monsterLight.intensity = 0;
+                    } else {
+                        if (monsterLight.intensity > 0) monsterLight.intensity *= 0.9;
+                    }
+                }
+            }
+
+            // 更新 Sprite 尘土粒子动画
+            if (impactDustGroup) {
+                impactDustGroup.userData.life -= delta;
+                impactDustGroup.children.forEach(sprite => {
+                    sprite.position.add(sprite.userData.velocity.clone().multiplyScalar(delta));
+                    sprite.userData.velocity.y *= 0.95; // 阻力
+                    sprite.material.rotation += sprite.userData.rotationSpeed;
+                    sprite.material.opacity = impactDustGroup.userData.life / 1.5; // Fade out
+                });
+                if (impactDustGroup.userData.life <= 0) {
+                    scene.remove(impactDustGroup);
+                    impactDustGroup = null;
+                }
+            }
+
+            if (Math.random() > 0.995) { dirLight.intensity = 8; scene.backgroundIntensity = 1.5; lightningMat.uniforms.uOpacity.value = 1.0; lightningMat.uniforms.uSeed.value = Math.random() * 100; lightningSphere.rotation.y = Math.random() * Math.PI * 2; lightningSphere.rotation.x = (Math.random() - 0.5) * 1.0; } else { if (dirLight.intensity > 2) dirLight.intensity *= 0.85; if (scene.backgroundIntensity > 0.2) scene.backgroundIntensity *= 0.9; if (lightningMat.uniforms.uOpacity.value > 0.01) { lightningMat.uniforms.uOpacity.value *= 0.8; } else { lightningMat.uniforms.uOpacity.value = 0; } }
+
+            renderer.render(scene, camera);
+        }
+        animate();
+        window.addEventListener('resize', () => { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); });
+    </script>
+</body>
+
+</html>
