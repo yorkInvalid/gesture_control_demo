@@ -1,10 +1,11 @@
-=
 <!DOCTYPE html>
 <html lang="zh">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://unpkg.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https://cdn.jsdelivr.net blob:; worker-src 'self' blob:; font-src 'self' data:; object-src 'none';">
     <title>3D Monster Hand Tracking Demo</title>
 
     <script src="https://unpkg.com/three@0.136.0/build/three.min.js"></script>
@@ -67,6 +68,66 @@
             display: none;
         }
 
+        #pause-button {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            width: 60px;
+            height: 60px;
+            background: rgba(0, 0, 0, 0.7);
+            border: 3px solid #ff0000;
+            border-radius: 50%;
+            cursor: pointer;
+            z-index: 100;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 0 20px rgba(255, 0, 0, 0.5), inset 0 0 20px rgba(255, 0, 0, 0.2);
+            transition: all 0.3s ease;
+            font-family: 'Courier New', Courier, monospace;
+        }
+
+        #pause-button:hover {
+            background: rgba(20, 0, 0, 0.9);
+            box-shadow: 0 0 30px rgba(255, 0, 0, 0.8), inset 0 0 30px rgba(255, 0, 0, 0.3);
+            transform: scale(1.1);
+        }
+
+        #pause-button:active {
+            transform: scale(0.95);
+        }
+
+        #pause-button.paused {
+            border-color: #ff8800;
+            box-shadow: 0 0 20px rgba(255, 136, 0, 0.5), inset 0 0 20px rgba(255, 136, 0, 0.2);
+        }
+
+        #pause-button.paused:hover {
+            box-shadow: 0 0 30px rgba(255, 136, 0, 0.8), inset 0 0 30px rgba(255, 136, 0, 0.3);
+        }
+
+        #pause-icon {
+            width: 0;
+            height: 0;
+            border-left: 12px solid #ff0000;
+            border-top: 8px solid transparent;
+            border-bottom: 8px solid transparent;
+            margin-left: 3px;
+            filter: drop-shadow(0 0 5px #ff0000);
+            transition: all 0.3s ease;
+        }
+
+        #pause-button.paused #pause-icon {
+            border-left: 4px solid #ff8800;
+            border-right: 4px solid #ff8800;
+            border-top: none;
+            border-bottom: none;
+            margin-left: 0;
+            width: 12px;
+            height: 16px;
+            filter: drop-shadow(0 0 5px #ff8800);
+        }
+
         .input_video {
             display: none;
         }
@@ -75,9 +136,7 @@
             position: absolute;
             width: 100%;
             height: 100%;
-            transform: scaleX(-1);
             z-index: 2;
-            opacity: 0.1;
             pointer-events: none;
         }
     </style>
@@ -94,6 +153,9 @@
     </div>
 
     <div id="ui-layer">WAITING FOR NEURAL LINK...</div>
+    <div id="pause-button" title="暂停/恢复">
+        <div id="pause-icon"></div>
+    </div>
     <video class="input_video"></video>
     <canvas class="output_canvas" width="1280" height="720"></canvas>
     <div id="canvas-container"></div>
@@ -109,13 +171,38 @@
         let lightningSphere, lightningMat;
         let isGrabbing = false;
         let targetX = 0, targetY = 2;
+        const groundHeight = 0.2;
+        let monsterRestY = groundHeight;
+        const canvasElement = document.getElementsByClassName('output_canvas')[0];
+        const canvasCtx = canvasElement.getContext('2d');
+        const gestureTrail = [];
+        const maxTrailLength = 40;
+        let smoothedLatency = 0;
+        let lastResultTimestamp = performance.now();
+        let openHandHold = 0;
+        const WEATHER_HOLD_MS = 900;
+        let weatherMode = 'calm';
+        let lastWeatherToggle = 0;
+        let lightningIntensity = 0;
+        let nextStormLightning = 0;
+        const trees = [];
+        const cracks = [];
+        const fireBursts = [];
+        let crackTexture;
+        let absorbedEnergy = 0;
         const clock = new THREE.Clock();
+        const baseBackgroundIntensity = 0.2;
+        const baseDirLightIntensity = 2;
 
         // 物理变量
         let monsterVelocityY = 0;
         const gravity = -25;
         let isGrounded = false;
         let impactDustGroup = null; // 改为 Sprite 组
+
+        // 暂停状态
+        let isPaused = false;
+        let cameraPaused = false;
 
         // --- 加载管理器 ---
         const manager = new THREE.LoadingManager();
@@ -143,6 +230,7 @@
         renderer.shadowMap.enabled = true;
         renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         document.getElementById('canvas-container').appendChild(renderer.domElement);
+        crackTexture = generateCrackTexture();
 
         // --- 加载素材 ---
         const textureLoader = new THREE.TextureLoader(manager);
@@ -150,7 +238,7 @@
             texture.mapping = THREE.EquirectangularReflectionMapping;
             scene.environment = texture;
             scene.background = texture;
-            scene.backgroundIntensity = 0.2;
+            scene.backgroundIntensity = baseBackgroundIntensity;
         });
 
         const groundColor = textureLoader.load('ground_color.jpg');
@@ -171,7 +259,7 @@
         ground.receiveShadow = true;
         scene.add(ground);
 
-        const dirLight = new THREE.DirectionalLight(0xaaccff, 2);
+        const dirLight = new THREE.DirectionalLight(0xaaccff, baseDirLightIntensity);
         dirLight.position.set(-10, 20, -10);
         dirLight.castShadow = true;
         dirLight.shadow.mapSize.set(1024, 1024);
@@ -192,15 +280,30 @@
         const gltfLoader = new THREE.GLTFLoader(manager);
         gltfLoader.load('tree.glb', function (gltf) {
             const treeModel = gltf.scene;
-            for (let i = 0; i < 10; i++) {
+            for (let i = 0; i < 12; i++) {
                 const clone = treeModel.clone();
-                // --- 关键修改：增大生成半径，避开中心 ---
                 const angle = Math.random() * Math.PI * 2;
-                // 最小半径从 5 改为 12，确保中心区域空旷
                 const radius = 12 + Math.random() * 15;
                 clone.position.set(Math.cos(angle) * radius, -0.5, Math.sin(angle) * radius);
                 const scale = 0.5 + Math.random() * 1.5; clone.scale.set(scale, scale, scale); clone.rotation.y = Math.random() * Math.PI;
-                clone.traverse((node) => { if (node.isMesh) { node.castShadow = true; node.receiveShadow = true; if (node.material) node.material.color.setHex(0xaa8888); } });
+                const materials = [];
+                const treeData = { mesh: clone, energy: 100, isDestroyed: false, materials };
+                clone.userData.energy = 100;
+                clone.traverse((node) => {
+                    if (node.isMesh) {
+                        if (node.material && node.material.isMaterial) {
+                            node.material = node.material.clone();
+                        }
+                        node.castShadow = true;
+                        node.receiveShadow = true;
+                        if (node.material) {
+                            materials.push(node.material);
+                            // 记录材质原始颜色以便恢复
+                            node.material.userData = { baseColor: node.material.color.clone() };
+                        }
+                    }
+                });
+                trees.push(treeData);
                 scene.add(clone);
             }
         });
@@ -208,9 +311,13 @@
         gltfLoader.load('monster.glb', function (gltf) {
             monsterModel = gltf.scene;
             monsterModel.scale.set(1, 1, 1);
-            monsterModel.position.set(0, 5, 0);
+            const bbox = new THREE.Box3().setFromObject(monsterModel);
+            monsterRestY = groundHeight - bbox.min.y;
+            monsterModel.position.set(0, monsterRestY, 0);
             monsterModel.traverse((node) => { if (node.isMesh) { node.castShadow = true; node.receiveShadow = true; } });
             scene.add(monsterModel);
+            isGrounded = true;
+            monsterVelocityY = 0;
             if (gltf.animations && gltf.animations.length > 0) {
                 mixer = new THREE.AnimationMixer(monsterModel);
                 monsterAction = mixer.clipAction(gltf.animations[0]);
@@ -236,33 +343,276 @@
             // 尘土材质：使用烟雾纹理，设置为土褐色
             const dustMaterial = new THREE.SpriteMaterial({
                 map: smokeTexture,
-                color: 0x8b5a2b, // 土褐色
-                transparent: true, opacity: 0.8, depthWrite: false, blending: THREE.NormalBlending
+                color: 0x9c6b3c, // 更亮的尘土色
+                transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.NormalBlending
             });
 
-            const dustCount = 25;
+            const dustCount = 60;
             for (let i = 0; i < dustCount; i++) {
                 const sprite = new THREE.Sprite(dustMaterial);
                 sprite.position.set(position.x + (Math.random() - 0.5) * 3, position.y + Math.random() * 1.5, position.z + (Math.random() - 0.5) * 3);
-                const scale = 2 + Math.random() * 3;
+                const scale = (2 + Math.random() * 3) * 1.5;
                 sprite.scale.set(scale, scale, scale);
                 sprite.material.rotation = Math.random() * Math.PI * 2;
                 sprite.userData = {
-                    velocity: new THREE.Vector3((Math.random() - 0.5) * 4, Math.random() * 6, (Math.random() - 0.5) * 4),
-                    rotationSpeed: (Math.random() - 0.5) * 0.1
+                    velocity: new THREE.Vector3((Math.random() - 0.5) * 6, Math.random() * 10, (Math.random() - 0.5) * 6),
+                    rotationSpeed: (Math.random() - 0.5) * 0.12
                 };
                 impactDustGroup.add(sprite);
             }
-            impactDustGroup.userData.life = 1.5;
+            impactDustGroup.userData.life = 2.2;
             scene.add(impactDustGroup);
+        }
+
+        function generateCrackTexture() {
+            const size = 256;
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = size;
+            const ctx = canvas.getContext('2d');
+            const gradient = ctx.createRadialGradient(size / 2, size / 2, 10, size / 2, size / 2, size / 2);
+            gradient.addColorStop(0, 'rgba(150,60,60,0.6)');
+            gradient.addColorStop(0.5, 'rgba(60,10,10,0.4)');
+            gradient.addColorStop(1, 'rgba(20,0,0,0)');
+            ctx.fillStyle = gradient;
+            ctx.fillRect(0, 0, size, size);
+            ctx.strokeStyle = 'rgba(255,150,150,0.2)';
+            ctx.lineWidth = 2;
+            for (let i = 0; i < 25; i++) {
+                ctx.beginPath();
+                ctx.moveTo(size / 2, size / 2);
+                const ray = Math.random() * Math.PI * 2;
+                const length = size / 2 * (0.4 + Math.random() * 0.6);
+                ctx.lineTo(size / 2 + Math.cos(ray) * length, size / 2 + Math.sin(ray) * length);
+                ctx.stroke();
+            }
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        function createGroundFracture(position, strength = 1) {
+            if (!crackTexture) crackTexture = generateCrackTexture();
+            const crackGeo = new THREE.PlaneGeometry(10 * strength, 10 * strength);
+            const crackMat = new THREE.MeshBasicMaterial({
+                map: crackTexture,
+                transparent: true,
+                opacity: 1,
+                depthWrite: false
+            });
+            const crack = new THREE.Mesh(crackGeo, crackMat);
+            crack.position.set(position.x, groundHeight + 0.01, position.z);
+            crack.rotation.x = -Math.PI / 2;
+            crack.rotation.z = Math.random() * Math.PI;
+            crack.userData.life = 3.5;
+            cracks.push(crack);
+            scene.add(crack);
+        }
+
+        function createFireBurst(position, strength = 1) {
+            const group = new THREE.Group();
+            const flameMaterial = new THREE.SpriteMaterial({
+                map: smokeTexture,
+                color: 0xff6a00,
+                transparent: true,
+                opacity: 0.9,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+            for (let i = 0; i < 25; i++) {
+                const sprite = new THREE.Sprite(flameMaterial.clone());
+                sprite.scale.set(2 + Math.random() * 2, 2 + Math.random() * 3, 1);
+                sprite.position.set(
+                    position.x + (Math.random() - 0.5) * strength * 2,
+                    groundHeight + Math.random() * 2,
+                    position.z + (Math.random() - 0.5) * strength * 2
+                );
+                sprite.material.opacity = 0.9;
+                sprite.userData = {
+                    velocity: new THREE.Vector3((Math.random() - 0.5) * 2, Math.random() * 4 + 1, (Math.random() - 0.5) * 2),
+                    life: 1.2 + Math.random() * 0.8
+                };
+                group.add(sprite);
+            }
+            flameMaterial.dispose();
+            group.userData = { life: 2.5 };
+            fireBursts.push(group);
+            scene.add(group);
+        }
+
+        const debrisBursts = [];
+        function createRockDebris(position, strength = 1) {
+            const geo = new THREE.BufferGeometry();
+            const count = 120;
+            const positions = new Float32Array(count * 3);
+            const velocities = [];
+            for (let i = 0; i < count; i++) {
+                positions[i * 3] = position.x;
+                positions[i * 3 + 1] = position.y;
+                positions[i * 3 + 2] = position.z;
+                const dir = new THREE.Vector3((Math.random() - 0.5), Math.random(), (Math.random() - 0.5)).normalize();
+                const speed = (4 + Math.random() * 6) * strength;
+                velocities.push(dir.multiplyScalar(speed));
+            }
+            geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            const mat = new THREE.PointsMaterial({
+                color: 0x6a5240,
+                size: 0.15,
+                sizeAttenuation: true,
+                transparent: true,
+                opacity: 0.9
+            });
+            const points = new THREE.Points(geo, mat);
+            points.userData = { velocities, life: 2.0 };
+            debrisBursts.push(points);
+            scene.add(points);
+        }
+
+        function toggleWeatherMode() {
+            if (weatherMode === 'calm') {
+                weatherMode = 'storm';
+                nextStormLightning = 0.5;
+                uiText.innerText = "STORM CHANNEL OPEN";
+                uiText.style.color = '#ff8800';
+                triggerLightning(0.8);
+            } else {
+                weatherMode = 'calm';
+                uiText.innerText = "LINK STABILIZED";
+                uiText.style.color = '#ff0000';
+            }
+        }
+
+        function triggerLightning(strength = 1) {
+            lightningIntensity = Math.min(1, lightningIntensity + strength);
+            lightningMat.uniforms.uOpacity.value = lightningIntensity;
+            lightningMat.uniforms.uSeed.value = Math.random() * 100;
+            lightningSphere.rotation.y = Math.random() * Math.PI * 2;
+            lightningSphere.rotation.x = (Math.random() - 0.5) * 1.0;
+        }
+
+        function applyShockwaveDamage(position, radius) {
+            trees.forEach(tree => {
+                if (tree.isDestroyed) return;
+                const dist = tree.mesh.position.distanceTo(position);
+                if (dist < radius) {
+                    tree.energy -= 70;
+                    tree.energy = Math.max(0, tree.energy);
+                    applyTreeEnergyVisual(tree);
+                    if (tree.energy <= 0) {
+                        tree.energy = 0;
+                        tree.isDestroyed = true;
+                        createFireBurst(tree.mesh.position, 0.6);
+                    }
+                }
+            });
+        }
+
+        function updateCracks(delta) {
+            for (let i = cracks.length - 1; i >= 0; i--) {
+                const crack = cracks[i];
+                crack.userData.life -= delta;
+                crack.material.opacity = Math.max(0, crack.userData.life / 3.5);
+                crack.scale.multiplyScalar(1 + delta * 0.1);
+                if (crack.userData.life <= 0) {
+                    scene.remove(crack);
+                    crack.material.dispose();
+                    crack.geometry.dispose();
+                    cracks.splice(i, 1);
+                }
+            }
+        }
+
+        function updateFire(delta) {
+            for (let i = fireBursts.length - 1; i >= 0; i--) {
+                const burst = fireBursts[i];
+                burst.userData.life -= delta;
+                burst.children.forEach(sprite => {
+                    const velocity = sprite.userData.velocity;
+                    sprite.position.addScaledVector(velocity, delta);
+                    sprite.userData.velocity.multiplyScalar(0.96);
+                    sprite.material.opacity = Math.max(0, sprite.material.opacity - delta * 0.7);
+                });
+                if (burst.userData.life <= 0) {
+                    burst.children.forEach(sprite => {
+                        if (sprite.material) sprite.material.dispose();
+                        sprite.geometry && sprite.geometry.dispose && sprite.geometry.dispose();
+                    });
+                    scene.remove(burst);
+                    fireBursts.splice(i, 1);
+                }
+            }
+        }
+
+        function updateDebris(delta) {
+            for (let i = debrisBursts.length - 1; i >= 0; i--) {
+                const points = debrisBursts[i];
+                points.userData.life -= delta;
+                const positions = points.geometry.getAttribute('position');
+                const velocities = points.userData.velocities;
+                for (let j = 0; j < velocities.length; j++) {
+                    const v = velocities[j];
+                    v.y += gravity * 0.2 * delta;
+                    positions.setX(j, positions.getX(j) + v.x * delta);
+                    positions.setY(j, positions.getY(j) + v.y * delta);
+                    positions.setZ(j, positions.getZ(j) + v.z * delta);
+                }
+                positions.needsUpdate = true;
+                points.material.opacity = Math.max(0, points.userData.life / 2.0);
+                if (points.userData.life <= 0) {
+                    scene.remove(points);
+                    points.geometry.dispose();
+                    points.material.dispose();
+                    debrisBursts.splice(i, 1);
+                }
+            }
+        }
+
+        function applyTreeEnergyVisual(tree) {
+            // 保持原始材质颜色，不再随能量变化染色
+            return;
+        }
+
+        function updateTreeEnergies(delta) {
+            if (!monsterModel) return;
+            trees.forEach(tree => {
+                if (tree.energy <= 0 || !tree.mesh) return;
+                const dist = monsterModel.position.distanceTo(tree.mesh.position);
+                if (isGrabbing && dist < 6) {
+                    tree.energy -= delta * 25;
+                    absorbedEnergy += delta * 5;
+                    applyTreeEnergyVisual(tree);
+                    if (tree.energy <= 0) {
+                        tree.isDestroyed = true;
+                        createFireBurst(tree.mesh.position, 0.5);
+                    }
+                }
+            });
+        }
+
+        function updateWeather(delta) {
+            if (weatherMode === 'storm') {
+                nextStormLightning -= delta;
+                if (nextStormLightning <= 0) {
+                    triggerLightning(0.6 + Math.random() * 0.4);
+                    nextStormLightning = 0.8 + Math.random() * 1.5;
+                }
+            }
+            lightningIntensity = Math.max(0, lightningIntensity - delta * 0.9);
+            lightningMat.uniforms.uOpacity.value = lightningIntensity;
+            const targetDir = baseDirLightIntensity + lightningIntensity * 5;
+            dirLight.intensity += (targetDir - dirLight.intensity) * 0.15;
+            const targetBg = baseBackgroundIntensity + (weatherMode === 'storm' ? 0.3 : 0) + lightningIntensity * 1.5;
+            scene.backgroundIntensity += (targetBg - scene.backgroundIntensity) * 0.1;
         }
 
         function triggerImpact() {
             isGrounded = true;
             monsterVelocityY = 0;
-            monsterModel.position.y = -0.5;
+            monsterModel.position.y = monsterRestY;
             if (mixer) mixer.timeScale = 0;
             createImpactDust(monsterModel.position);
+            createGroundFracture(monsterModel.position, 1.2);
+            createFireBurst(monsterModel.position, 1);
+            createRockDebris(monsterModel.position, 1);
+            applyShockwaveDamage(monsterModel.position, 10);
+            triggerLightning(0.4);
             monsterLight.intensity = 15;
             monsterLight.position.copy(monsterModel.position);
             monsterLight.position.y = 1;
@@ -271,13 +621,125 @@
         // --- Hand Tracking ---
         const videoElement = document.getElementsByClassName('input_video')[0];
         const uiText = document.getElementById('ui-layer');
+        function drawArcaneCursor(ctx, landmarks, isPinching) {
+            const thumb = landmarks[4];
+            const index = landmarks[8];
+            const palm = landmarks[9];
+            const toCanvas = (p) => ({ x: p.x * canvasElement.width, y: p.y * canvasElement.height });
+            const palmC = toCanvas(palm);
+            const thumbC = toCanvas(thumb);
+            const indexC = toCanvas(index);
+            const t = performance.now() * 0.002;
+            const baseRadius = isPinching ? 60 : 80;
+
+            // 深邃虚空核心 + 红边晕染
+            const coreGradient = ctx.createRadialGradient(palmC.x, palmC.y, 0, palmC.x, palmC.y, baseRadius);
+            coreGradient.addColorStop(0, 'rgba(5, 0, 10, 0.98)');
+            coreGradient.addColorStop(0.35, 'rgba(15, 5, 15, 0.6)');
+            coreGradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            ctx.fillStyle = coreGradient;
+            ctx.beginPath();
+            ctx.arc(palmC.x, palmC.y, baseRadius, 0, Math.PI * 2);
+            ctx.fill();
+
+            // 复古霓虹红描边圆环
+            ctx.save();
+            ctx.translate(palmC.x, palmC.y);
+            ctx.rotate(t * 0.7);
+            ctx.strokeStyle = 'rgba(255, 40, 60, 0.7)';
+            ctx.lineWidth = 4;
+            ctx.beginPath();
+            ctx.ellipse(0, 0, baseRadius * 0.9, baseRadius * 0.55, 0.15, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+
+            // 暗能量旋涡（多层旋转噪声线）
+            for (let i = 0; i < 2; i++) {
+                ctx.save();
+                ctx.translate(palmC.x, palmC.y);
+                ctx.rotate(t * (0.9 + i * 0.4));
+                ctx.strokeStyle = i === 0 ? 'rgba(255, 60, 80, 0.4)' : 'rgba(20, 60, 120, 0.4)';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                for (let a = 0; a <= Math.PI * 2; a += Math.PI / 24) {
+                    const jitter = Math.sin(t * 2 + a * 6 + i) * 6;
+                    const r = baseRadius * 0.6 + jitter;
+                    ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r * 0.7);
+                }
+                ctx.closePath();
+                ctx.stroke();
+                ctx.restore();
+            }
+
+            // 抓取触须（指尖到虚空点）
+            ctx.strokeStyle = 'rgba(255, 80, 100, 0.9)';
+            ctx.lineWidth = 5;
+            const drawTendril = (pt, phase) => {
+                const ctrlRadius = baseRadius * 0.65;
+                const ctrlAngle = t * 1.5 + phase;
+                const ctrl = {
+                    x: palmC.x + Math.cos(ctrlAngle) * ctrlRadius,
+                    y: palmC.y + Math.sin(ctrlAngle) * ctrlRadius
+                };
+                ctx.beginPath();
+                ctx.moveTo(pt.x, pt.y);
+                ctx.quadraticCurveTo(ctrl.x, ctrl.y, palmC.x, palmC.y);
+                ctx.stroke();
+                // 血滴母题
+                ctx.fillStyle = 'rgba(190, 0, 20, 0.85)';
+                ctx.beginPath();
+                ctx.ellipse(ctrl.x, ctrl.y, 4, 7, 0.2, 0, Math.PI * 2);
+                ctx.fill();
+            };
+            drawTendril(thumbC, 0.4);
+            drawTendril(indexC, 1.2);
+
+            // 虚空点
+            ctx.fillStyle = 'rgba(0, 0, 0, 1)';
+            ctx.beginPath();
+            ctx.arc(palmC.x, palmC.y, 6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(255, 30, 50, 0.7)';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(palmC.x, palmC.y, 10 + Math.sin(t * 3) * 1.5, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // 漂浮孢子/残渣
+            for (let i = 0; i < 22; i++) {
+                const angle = t * 0.6 + i * 0.95;
+                const rad = baseRadius * (0.45 + 0.35 * Math.sin(t * 0.5 + i));
+                const x = palmC.x + Math.cos(angle) * rad;
+                const y = palmC.y + Math.sin(angle) * rad;
+                ctx.fillStyle = i % 3 === 0 ? 'rgba(255, 50, 70, 0.55)' : 'rgba(30, 50, 100, 0.45)';
+                ctx.beginPath();
+                ctx.arc(x, y, 2 + Math.random() * 0.8, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
         function onResults(results) {
+            const now = performance.now();
+            const deltaMs = now - lastResultTimestamp;
+            lastResultTimestamp = now;
+            smoothedLatency = smoothedLatency * 0.85 + deltaMs * 0.15;
+
+            canvasCtx.save();
+            canvasCtx.setTransform(1, 0, 0, 1, 0, 0);
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+            canvasCtx.save();
+            canvasCtx.translate(canvasElement.width, 0);
+            canvasCtx.scale(-1, 1);
+
+            let hasHand = false;
             if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
                 for (const landmarks of results.multiHandLandmarks) {
+                    hasHand = true;
                     const thumb = landmarks[4]; const index = landmarks[8]; const palm = landmarks[9];
                     const dist = Math.hypot(thumb.x - index.x, thumb.y - index.y);
+                    const isPinching = dist < 0.08;
                     const x = (1 - palm.x - 0.5) * 8; const y = (0.5 - palm.y) * 5 + 2;
-                    if (dist < 0.08) {
+                    if (isPinching) {
                         isGrabbing = true;
                         isGrounded = false;
                         monsterVelocityY = 0;
@@ -288,25 +750,117 @@
                         isGrabbing = false;
                         uiText.innerText = "Waiting for Gesture..."; uiText.style.color = "#880000"; uiText.style.textShadow = "none";
                     }
+                    if (!isPinching) {
+                        if (dist > 0.2) {
+                            openHandHold += deltaMs;
+                            if (openHandHold > WEATHER_HOLD_MS && now - lastWeatherToggle > 1500) {
+                                toggleWeatherMode();
+                                lastWeatherToggle = now;
+                                openHandHold = 0;
+                            }
+                        } else {
+                            openHandHold = Math.max(0, openHandHold - deltaMs);
+                        }
+                    } else {
+                        openHandHold = 0;
+                    }
+
+                    drawArcaneCursor(canvasCtx, landmarks, isPinching);
+                    const palmPoint = { x: palm.x, y: palm.y, active: isPinching };
+                    gestureTrail.push(palmPoint);
+                    if (gestureTrail.length > maxTrailLength) gestureTrail.shift();
                 }
-            } else { isGrabbing = false; }
+            } else {
+                isGrabbing = false;
+                if (gestureTrail.length > 0) gestureTrail.shift();
+                openHandHold = 0;
+            }
+
+            if (gestureTrail.length > 1) {
+                for (let i = 1; i < gestureTrail.length; i++) {
+                    const prev = gestureTrail[i - 1];
+                    const current = gestureTrail[i];
+                    const alpha = i / gestureTrail.length;
+                    canvasCtx.strokeStyle = current.active ? `rgba(255, 70, 70, ${alpha})` : `rgba(255, 255, 255, ${alpha * 0.5})`;
+                    canvasCtx.lineWidth = current.active ? 3 : 1.5;
+                    canvasCtx.beginPath();
+                    canvasCtx.moveTo(prev.x * canvasElement.width, prev.y * canvasElement.height);
+                    canvasCtx.lineTo(current.x * canvasElement.width, current.y * canvasElement.height);
+                    canvasCtx.stroke();
+                }
+            }
+            canvasCtx.restore();
+
+            const statusText = hasHand ? (isGrabbing ? "TELEKINESIS ACTIVE" : "HAND TRACKED") : "HAND NOT DETECTED";
+            canvasCtx.fillStyle = isGrabbing ? 'rgba(255, 0, 0, 0.35)' : 'rgba(0, 0, 0, 0.4)';
+            canvasCtx.fillRect(20, 20, 320, 60);
+            canvasCtx.fillStyle = '#ffffff';
+            canvasCtx.font = '20px \"Courier New\", monospace';
+            canvasCtx.fillText(statusText, 40, 57);
+            canvasCtx.fillStyle = isGrabbing ? '#ff5555' : '#ffaa00';
+            canvasCtx.fillRect(20, 20, 8, 60);
+
+            const latencyBarWidth = 220;
+            const latencyBarHeight = 16;
+            const latencyX = canvasElement.width - latencyBarWidth - 30;
+            const latencyY = canvasElement.height - latencyBarHeight - 30;
+            const latencyRatio = Math.min(smoothedLatency / 200, 1);
+            const latencyColor = latencyRatio < 0.5 ? '#4caf50' : latencyRatio < 0.8 ? '#ff9800' : '#f44336';
+            canvasCtx.fillStyle = 'rgba(255,255,255,0.2)';
+            canvasCtx.fillRect(latencyX, latencyY, latencyBarWidth, latencyBarHeight);
+            canvasCtx.fillStyle = latencyColor;
+            canvasCtx.fillRect(latencyX, latencyY, latencyBarWidth * (1 - latencyRatio), latencyBarHeight);
+            canvasCtx.strokeStyle = 'rgba(255,255,255,0.5)';
+            canvasCtx.strokeRect(latencyX, latencyY, latencyBarWidth, latencyBarHeight);
+            canvasCtx.font = '12px \"Courier New\", monospace';
+            canvasCtx.fillStyle = '#ffffff';
+            canvasCtx.fillText(`Latency ${smoothedLatency.toFixed(0)}ms`, latencyX, latencyY - 6);
+
+            canvasCtx.restore();
         }
         const hands = new Hands({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}` });
         hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
         hands.onResults(onResults);
-        const cam = new Camera(videoElement, { onFrame: async () => { await hands.send({ image: videoElement }); }, width: 1280, height: 720 });
+        const cam = new Camera(videoElement, {
+            onFrame: async () => {
+                if (!isPaused) {
+                    await hands.send({ image: videoElement });
+                }
+            },
+            width: 1280,
+            height: 720
+        });
         cam.start();
+
+        // 暂停按钮功能
+        const pauseButton = document.getElementById('pause-button');
+        const pauseIcon = document.getElementById('pause-icon');
+        pauseButton.addEventListener('click', () => {
+            isPaused = !isPaused;
+            if (isPaused) {
+                pauseButton.classList.add('paused');
+                if (mixer) mixer.timeScale = 0;
+                cameraPaused = true;
+            } else {
+                pauseButton.classList.remove('paused');
+                if (mixer) mixer.timeScale = 1;
+                cameraPaused = false;
+            }
+        });
 
         // --- 渲染循环 ---
         function animate() {
             requestAnimationFrame(animate);
-            const delta = clock.getDelta();
+            const delta = isPaused ? 0 : clock.getDelta();
             const elapsed = clock.getElapsedTime();
-            if (mixer) mixer.update(delta);
-            if (scene.backgroundRotation) scene.backgroundRotation.y += 0.0003;
-            particles.rotation.y = elapsed * 0.05; particles.position.y = Math.sin(elapsed * 0.2) * 2;
+            if (mixer && !isPaused) mixer.update(delta);
+            if (!isPaused) {
+                if (scene.backgroundRotation) scene.backgroundRotation.y += 0.0003;
+                particles.rotation.y = elapsed * 0.05;
+                particles.position.y = Math.sin(elapsed * 0.2) * 2;
+            }
 
-            if (monsterModel) {
+            if (monsterModel && !isPaused) {
                 if (isGrabbing) {
                     monsterModel.position.x += (targetX - monsterModel.position.x) * 0.1;
                     monsterModel.position.y += (targetY - monsterModel.position.y) * 0.1;
@@ -319,7 +873,10 @@
                         monsterVelocityY += gravity * delta;
                         monsterModel.position.y += monsterVelocityY * delta;
                         monsterModel.rotation.x += monsterVelocityY * 0.005;
-                        if (monsterModel.position.y < 0.2) { triggerImpact(); }
+                        if (monsterModel.position.y <= monsterRestY) {
+                            monsterModel.position.y = monsterRestY;
+                            triggerImpact();
+                        }
                         monsterLight.intensity = 0;
                     } else {
                         if (monsterLight.intensity > 0) monsterLight.intensity *= 0.9;
@@ -328,7 +885,7 @@
             }
 
             // 更新 Sprite 尘土粒子动画
-            if (impactDustGroup) {
+            if (impactDustGroup && !isPaused) {
                 impactDustGroup.userData.life -= delta;
                 impactDustGroup.children.forEach(sprite => {
                     sprite.position.add(sprite.userData.velocity.clone().multiplyScalar(delta));
@@ -342,7 +899,13 @@
                 }
             }
 
-            if (Math.random() > 0.995) { dirLight.intensity = 8; scene.backgroundIntensity = 1.5; lightningMat.uniforms.uOpacity.value = 1.0; lightningMat.uniforms.uSeed.value = Math.random() * 100; lightningSphere.rotation.y = Math.random() * Math.PI * 2; lightningSphere.rotation.x = (Math.random() - 0.5) * 1.0; } else { if (dirLight.intensity > 2) dirLight.intensity *= 0.85; if (scene.backgroundIntensity > 0.2) scene.backgroundIntensity *= 0.9; if (lightningMat.uniforms.uOpacity.value > 0.01) { lightningMat.uniforms.uOpacity.value *= 0.8; } else { lightningMat.uniforms.uOpacity.value = 0; } }
+            if (!isPaused) {
+                updateTreeEnergies(delta);
+                updateCracks(delta);
+                updateFire(delta);
+                updateDebris(delta);
+                updateWeather(delta);
+            }
 
             renderer.render(scene, camera);
         }
